@@ -1624,7 +1624,7 @@ const App = (() => {
             '팀 전체 권한',
           ),
         ),
-        Object.keys(a.users)
+        ...Object.keys(a.users)
           .filter(u => TN.who(u))
           .map(u =>
             el(
@@ -1716,7 +1716,7 @@ const App = (() => {
                 ic('lock'),
                 '나만 보기',
               ),
-              p.access
+              p.access && p.parent
                 ? el(
                     'button.btn.quiet',
                     {
