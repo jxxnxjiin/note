@@ -77,7 +77,7 @@ npm run dev
 |---|---|
 | `GET /api/pages?parent={id}` | 페이지 목록. 데이터베이스 id를 주면 행 목록 |
 | `GET /api/pages/{id}?format=md` | 페이지와 본문 (`md`, `html`, 생략하면 블록 JSON) |
-| `POST /api/pages` | 만들기 `{"parent":"...","title":"...","props":{"속성id":값},"markdown":"본문"}` |
+| `POST /api/pages` | 만들기 `{"parent":"...","title":"...","props":{"속성id":값},"markdown":"본문"}`. 화면과 달리 `parent`와 `access`가 없으면 팀 모두가 봅니다. 나만 보려면 `"access":{"team":"none"}` |
 | `PATCH /api/pages/{id}` | 고치기. `props`는 보낸 속성만 바뀌고 `null`이면 비움 |
 | `POST /api/pages/{id}/body` | 본문 쓰기 `{"markdown":"..."}`. 끝에 붙고, `"mode":"replace"`면 새로 씀 |
 | `GET /api/pages/{id}/activity` | 변경 기록 |

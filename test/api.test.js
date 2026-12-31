@@ -89,6 +89,15 @@ test('API', async t => {
     assert.equal((await G('POST', 'pages', { id: 'gpage' })).s, 403);
     assert.equal((await G('PATCH', 'pages/page1', { title: 'x' })).s, 403);
   });
+  await t.test('맨 위로 꺼내도 보는 사람이 늘지 않는다', async () => {
+    const only = { team: 'none', users: { [uA]: 'full' } };
+    await A('POST', 'pages', { id: 'mybox', title: '내 상자', access: only });
+    await A('POST', 'pages', { id: 'mykid', title: '내 하위', parent: 'mybox' });
+    assert.deepEqual((await A('PATCH', 'pages/mykid', { parent: null })).b.access, only);
+    assert.equal((await B('GET', 'pages/mykid')).s, 404);
+    await A('PATCH', 'pages/mykid', { access: null });
+    assert.equal((await B('GET', 'pages/mykid')).s, 200);
+  });
   await t.test('동시 편집은 글자 단위로 합쳐지고 다시 켜도 남는다', async () => {
     const a = new Y.Doc(),
       b = new Y.Doc();

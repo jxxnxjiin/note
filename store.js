@@ -198,6 +198,15 @@ async function createStore(db, files) {
         need(user, d.parent, 3);
         if (inside(d.parent, id)) throw bad('자기 안으로는 옮길 수 없습니다');
       } else if (user.role === 'guest') throw deny();
+      else if (before.parent && !before.access && !('access' in d)) {
+        // 맨 위로 꺼내면 따르던 권한이 사라진다. 그대로 적어 두어 보는 사람이 저절로 늘지 않게 한다
+        let up = tree.get(before.parent);
+        for (let i = 0; up && !up.access && i < 300; i++) up = tree.get(up.parent);
+        if (up) {
+          d = { ...d, access: { ...up.access, users: { ...up.access.users, ...(up.by ? { [up.by]: 'full' } : {}) } } };
+          c.access = obj(d.access, 50_000, true);
+        }
+      }
       c.parent_id = d.parent || null;
     }
     if (before.settings.locked && !('settings' in d) && ['title', 'def', 'icon', 'cover'].some(k => k in d))
