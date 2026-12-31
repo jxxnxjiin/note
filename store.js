@@ -1,5 +1,5 @@
 'use strict';
-/* 페이지, 권한, 본문, 댓글, 알림. SQL은 모두 여기와 auth.js에만 있다.
+/* 페이지, 권한, 본문, 댓글, 알림. 본문은 D1에, 지난 버전의 본문은 R2에 둔다.
    권한 단계: 0 없음, 1 보기, 2 댓글, 3 편집, 4 전체(공유 설정까지) */
 const Y = require('yjs'),
   ydoc = require('./ydoc'),
@@ -83,7 +83,20 @@ const toPage = r => ({
   uat: r.updated_at,
 });
 
-async function createStore(db) {
+// 긴 글을 D1 한 행(2MB)에 들어가게 나눈다. 이모지 하나가 둘로 갈라지지 않게 한다
+const PART = 500_000;
+function split(s) {
+  const out = [];
+  for (let i = 0; i < s.length || !out.length;) {
+    let e = Math.min(s.length, i + PART);
+    if (e < s.length && (s.charCodeAt(e) & 0xfc00) === 0xdc00) e--;
+    out.push(s.slice(i, e));
+    i = e;
+  }
+  return out;
+}
+
+async function createStore(db, files) {
   /* 권한 계산용 나무: 페이지마다 상위와 권한만 메모리에 둔다 */
   const tree = new Map();
   for (const r of await db.all('SELECT id, parent_id, access, trashed_at, created_by FROM pages'))
@@ -142,6 +155,7 @@ async function createStore(db) {
     else if (user.role === 'guest') throw deny();
     if (!['page', 'database', 'space'].includes(d.kind || 'page')) throw bad('없는 종류입니다');
     const now = Date.now(),
+      up = d.parent && !d.template ? await get(d.parent) : null,
       c = {
         title: '',
         ord: now / 1000,
@@ -156,21 +170,20 @@ async function createStore(db) {
         updated_by: user.id,
         updated_at: now,
       };
-    await db.tx(async t => {
-      if (d.parent) {
-        await t.lock('uid:' + d.parent);
-        const p = await t.get('SELECT def FROM pages WHERE id = ?', [d.parent]);
-        if (p?.def && !d.template)
-          c.uid = Number((await t.get('SELECT COALESCE(MAX(uid), 0) + 1 AS n FROM pages WHERE parent_id = ?', [d.parent])).n);
-      }
-      const k = Object.keys(c);
-      await t.run(`INSERT INTO pages (${k.join(', ')}) VALUES (${k.map(() => '?').join(', ')})`, Object.values(c));
-    });
+    // 데이터베이스의 줄이면 번호를 붙인다. 넣는 문장 안에서 세므로 동시에 만들어도 겹치지 않는다
+    const k = Object.keys(c),
+      uid = up?.def ? '(SELECT COALESCE(MAX(uid), 0) + 1 FROM pages WHERE parent_id = ?)' : 'NULL';
+    await db.run(`INSERT INTO pages (${k.join(', ')}, uid) VALUES (${k.map(() => '?').join(', ')}, ${uid})`, [
+      ...Object.values(c),
+      ...(up?.def ? [d.parent] : []),
+    ]);
     tree.set(d.id, { parent: d.parent || null, access: d.access || null, by: user.id });
     if (d.doc) await copyDoc(d.doc, d.id, user);
     return get(d.id);
   }
-  async function patch(user, id, d) {
+  // 속성은 읽어서 합친 뒤 쓰므로, 같은 페이지를 고치는 일은 차례로 한다
+  const patch = (user, id, d) => db.lock('page:' + id, () => patchNow(user, id, d));
+  async function patchNow(user, id, d) {
     const l = need(user, id, 3),
       before = await get(id);
     if (!before) throw none();
@@ -194,16 +207,13 @@ async function createStore(db) {
       c.updated_by = user.id;
       c.updated_at = Date.now();
     }
-    await db.tx(async t => {
-      if (d.props) {
-        await t.lock('page:' + id);
-        const cur = parse((await t.get('SELECT props FROM pages WHERE id = ?', [id])).props, {});
-        for (const k in d.props) d.props[k] == null ? delete cur[k] : (cur[k] = d.props[k]);
-        c.props = obj(cur, 500_000);
-      }
-      const k = Object.keys(c);
-      if (k.length) await t.run(`UPDATE pages SET ${k.map(x => x + ' = ?').join(', ')} WHERE id = ?`, [...Object.values(c), id]);
-    });
+    if (d.props) {
+      const cur = { ...before.props };
+      for (const k in d.props) d.props[k] == null ? delete cur[k] : (cur[k] = d.props[k]);
+      c.props = obj(cur, 500_000);
+    }
+    const k = Object.keys(c);
+    if (k.length) await db.run(`UPDATE pages SET ${k.map(x => x + ' = ?').join(', ')} WHERE id = ?`, [...Object.values(c), id]);
     const n = tree.get(id);
     if ('access' in d) n.access = d.access || null;
     if ('parent' in d) n.parent = d.parent || null;
@@ -222,8 +232,14 @@ async function createStore(db) {
   }
   async function purge(user, id) {
     need(user, id, 4);
-    const ids = [id, ...under(id)];
+    const ids = [id, ...under(id)],
+      old = [];
+    for (let i = 0; i < ids.length; i += 100) {
+      const l = ids.slice(i, i + 100); // D1은 한 문장에 값을 100개까지 받는다
+      old.push(...(await db.all(`SELECT id FROM page_versions WHERE page_id IN (${l.map(() => '?').join(', ')})`, l)));
+    }
     await db.run('DELETE FROM pages WHERE id = ?', [id]);
+    await dropVersions(old).catch(e => console.error('버전 파일 지우기 실패:', e.message));
     for (const x of ids) {
       tree.delete(x);
       docs.delete(x);
@@ -231,51 +247,98 @@ async function createStore(db) {
     return ids;
   }
 
-  /* 본문: 메모리의 Yjs 문서에 합치고 잠시 뒤 DB에 쓴다. 글자 단위로 합쳐지므로 동시 편집에서 잃는 내용이 없다. */
+  /* 본문: 메모리의 Yjs 문서에 합치고 DB에 쓴다. 글자 단위로 합쳐지므로 동시 편집에서 잃는 내용이 없다.
+     DB에 쓴 다음에 '저장됨'이라고 답한다. 서버가 갑자기 꺼져도 화면이 답을 못 받은 변경을 다시 보낸다. */
   const docs = new Map(),
     b64 = u => Buffer.from(u).toString('base64'),
     un = s => new Uint8Array(Buffer.from(String(s), 'base64'));
+  const parts = async (id, kind) =>
+      (await db.all('SELECT data FROM doc_parts WHERE page_id = ? AND kind = ? ORDER BY n', [id, kind]))
+        .map(r => r.data)
+        .join(''),
+    putParts = (id, kind, s) => {
+      const l = split(s);
+      return [
+        ...l.map((x, n) => [
+          'INSERT INTO doc_parts (page_id, kind, n, data) VALUES (?, ?, ?, ?) ON CONFLICT (page_id, kind, n) DO UPDATE SET data = excluded.data',
+          [id, kind, n, x],
+        ]),
+        ['DELETE FROM doc_parts WHERE page_id = ? AND kind = ? AND n >= ?', [id, kind, l.length]],
+      ];
+    },
+    putBlocks = (id, blocks, body) => [
+      ...putParts(id, 'blocks', blocks),
+      [
+        'INSERT INTO page_docs (page_id, body, updated_at) VALUES (?, ?, ?) ON CONFLICT (page_id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at',
+        [id, body.slice(0, 600_000), Date.now()], // 검색은 앞쪽 60만 자까지
+      ],
+    ],
+    dropVersions = async l => {
+      for (let i = 0; i < l.length; i += 1000) await files.delete(l.slice(i, i + 1000).map(x => 'versions/' + x.id));
+    };
+  async function version(id) {
+    const v = await db.get('SELECT * FROM page_versions WHERE id = ?', [id]),
+      f = v && (await files.get('versions/' + id));
+    return f ? { ...v, state: await f.text() } : null;
+  }
   async function open(id) {
     let d = docs.get(id);
     if (!d) {
-      d = { doc: new Y.Doc(), timer: 0, by: null, last: 0, ready: null };
+      d = { doc: new Y.Doc(), saving: null, by: null, last: 0, ready: null };
       docs.set(id, d);
       d.ready = (async () => {
-        const r = await db.get('SELECT state FROM page_docs WHERE page_id = ?', [id]);
-        if (r) Y.applyUpdate(d.doc, un(r.state));
+        const s = await parts(id, 'state');
+        if (s) Y.applyUpdate(d.doc, un(s));
         d.last = Number((await db.get('SELECT MAX(created_at) AS t FROM page_versions WHERE page_id = ?', [id]))?.t) || 0;
       })();
     }
-    await d.ready;
+    try {
+      await d.ready;
+    } catch (e) {
+      if (docs.get(id) === d) docs.delete(id); // 읽지 못했으면 다음에 다시 읽는다. 빈 문서로 덮어쓰지 않는다
+      throw e;
+    }
     d.used = Date.now();
     return d;
   }
-  async function write(id, d) {
-    clearTimeout(d.timer);
-    d.timer = 0;
+  const write = (id, d) => db.lock('doc:' + id, () => writeNow(id, d));
+  async function writeNow(id, d) {
     if (!d.dirty || !tree.has(id)) return;
     d.dirty = false;
-    const now = Date.now(),
-      old = await db.get('SELECT state FROM page_docs WHERE page_id = ?', [id]);
-    if (old && now - d.last > 10 * 60e3) {
-      d.last = now;
-      const p = await db.get('SELECT title FROM pages WHERE id = ?', [id]);
-      await db.run('INSERT INTO page_versions (id, page_id, title, state, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?)', [
-        newId('v'),
-        id,
-        p.title,
-        old.state,
-        d.by,
-        now,
-      ]);
-      const v = await db.all('SELECT id FROM page_versions WHERE page_id = ? ORDER BY created_at DESC', [id]);
-      for (const x of v.slice(50)) await db.run('DELETE FROM page_versions WHERE id = ?', [x.id]);
+    try {
+      const now = Date.now(),
+        old = now - d.last > 10 * 60e3 && (await parts(id, 'state'));
+      if (old) {
+        const v = newId('v'),
+          p = await db.get('SELECT title FROM pages WHERE id = ?', [id]);
+        await files.put('versions/' + v, old);
+        await db.run('INSERT INTO page_versions (id, page_id, title, author_id, created_at) VALUES (?, ?, ?, ?, ?)', [
+          v,
+          id,
+          p.title,
+          d.by,
+          now,
+        ]);
+        d.last = now;
+        const l = (await db.all('SELECT id FROM page_versions WHERE page_id = ? ORDER BY created_at DESC', [id])).slice(50);
+        if (l.length) {
+          await db.batch(l.map(x => ['DELETE FROM page_versions WHERE id = ?', [x.id]]));
+          await dropVersions(l);
+        }
+      }
+      await db.batch(putParts(id, 'state', b64(Y.encodeStateAsUpdate(d.doc))));
+    } catch (e) {
+      d.dirty = true;
+      throw e;
     }
-    await db.run(
-      'INSERT INTO page_docs (page_id, state, updated_at) VALUES (?, ?, ?) ON CONFLICT (page_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at',
-      [id, b64(Y.encodeStateAsUpdate(d.doc)), now],
-    );
   }
+  // 잠깐 모았다가 한 번에 쓴다. 그 사이에 온 변경은 같은 저장을 함께 기다린다
+  const save = (id, d) =>
+    (d.saving ||= new Promise(r => setTimeout(r, 300)).then(() => {
+      d.saving = null;
+      return write(id, d);
+    }));
+  // 메모리에 합치고, DB에 다 쓰면 끝나는 saved를 돌려준다. 다른 화면에는 기다리지 않고 바로 보낼 수 있다
   async function applyDoc(user, id, u) {
     need(user, id, 3);
     const d = await open(id);
@@ -286,14 +349,7 @@ async function createStore(db) {
     }
     d.by = user.id;
     d.dirty = true;
-    d.timer ||= setTimeout(
-      () =>
-        write(id, d).catch(e => {
-          d.dirty = true;
-          console.error('본문 저장 실패:', e.message);
-        }),
-      400,
-    );
+    return { saved: save(id, d) };
   }
   async function syncDoc(user, id, sv) {
     need(user, id, 1);
@@ -302,13 +358,8 @@ async function createStore(db) {
   }
   async function setBlocks(user, id, { blocks, body, links, snippet }) {
     need(user, id, 3);
-    await open(id);
-    const d = docs.get(id);
-    if (d.dirty) await write(id, d);
-    await db.run(
-      'INSERT INTO page_docs (page_id, state, blocks, body, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (page_id) DO UPDATE SET blocks = excluded.blocks, body = excluded.body',
-      [id, b64(Y.encodeStateAsUpdate(d.doc)), obj(blocks, 5_000_000), str(body, 2_000_000), Date.now()],
-    );
+    await write(id, await open(id));
+    await db.batch(putBlocks(id, obj(blocks, 5_000_000), str(body, 2_000_000)));
     return patch(user, id, { links, snippet });
   }
   // 서버에서 본문 쓰기. 열려 있는 화면에 보낼 변경분을 함께 돌려준다
@@ -342,8 +393,8 @@ async function createStore(db) {
     return { u, page: r.page };
   }
   const blocksOf = async id => {
-    const r = await db.get('SELECT blocks, body FROM page_docs WHERE page_id = ?', [id]);
-    return { blocks: parse(r?.blocks, {}), body: r?.body || '' };
+    const r = await db.get('SELECT body FROM page_docs WHERE page_id = ?', [id]);
+    return { blocks: parse((await parts(id, 'blocks')) || null, {}), body: r?.body || '' };
   };
   async function copyDoc(from, to, user) {
     need(user, from, 1);
@@ -353,24 +404,19 @@ async function createStore(db) {
     Y.applyUpdate(n.doc, Y.encodeStateAsUpdate(d.doc));
     n.dirty = true;
     await write(to, n);
-    await db.run('UPDATE page_docs SET blocks = ?, body = ? WHERE page_id = ?', [JSON.stringify(r.blocks), r.body, to]);
+    await db.batch(putBlocks(to, JSON.stringify(r.blocks), r.body));
   }
-  const flush = async () => {
-    for (const [id, d] of docs) if (d.dirty) await write(id, d);
-  };
-  const sweep = async () => {
+  const sweep = () => {
     for (const [id, d] of docs) if (!d.dirty && Date.now() - d.used > 10 * 60e3) docs.delete(id);
   };
 
   async function search(user, q, { by, since, title } = {}) {
-    const k = `%${String(q)
-        .toLowerCase()
-        .replace(/[\\%_]/g, '\\$&')}%`,
+    // LIKE는 D1에서 찾는 말이 50바이트(한글 16자)를 넘으면 오류가 나서 instr을 쓴다
+    const s = String(q).toLowerCase(),
       rows = await db.all(
-        `SELECT p.id, p.title, d.body, p.updated_at, p.created_by FROM pages p LEFT JOIN page_docs d ON d.page_id = p.id WHERE p.trashed_at IS NULL AND p.template = 0 AND (LOWER(p.title) LIKE ? ESCAPE '\\' ${title ? '' : "OR LOWER(COALESCE(d.body, '')) LIKE ? ESCAPE '\\' OR LOWER(p.props) LIKE ? ESCAPE '\\'"}) ORDER BY p.updated_at DESC LIMIT 400`,
-        title ? [k] : [k, k, k],
+        `SELECT p.id, p.title, d.body, p.updated_at, p.created_by FROM pages p LEFT JOIN page_docs d ON d.page_id = p.id WHERE p.trashed_at IS NULL AND p.template = 0 AND (instr(LOWER(p.title), ?) ${title ? '' : "OR instr(LOWER(COALESCE(d.body, '')), ?) OR instr(LOWER(p.props), ?)"}) ORDER BY p.updated_at DESC LIMIT 400`,
+        title ? [s] : [s, s, s],
       );
-    const s = String(q).toLowerCase();
     return rows
       .filter(r => level(user, r.id) && !dead(r.id) && (!by || r.created_by === by) && (!since || r.updated_at >= since))
       .sort((a, b) => b.title.toLowerCase().includes(s) - a.title.toLowerCase().includes(s))
@@ -386,16 +432,17 @@ async function createStore(db) {
     need(user, id, 1);
     const p = await get(id),
       name = p.title.trim(),
-      esc = s => s.replace(/[\\%_]/g, '\\$&'),
-      find = async (where, q) =>
-        (
-          await db.all(
-            `SELECT p.id, p.links, d.blocks FROM pages p LEFT JOIN page_docs d ON d.page_id = p.id WHERE p.trashed_at IS NULL AND p.template = 0 AND p.id <> ? AND ${where} LIKE ? ESCAPE '\\' ORDER BY p.updated_at DESC LIMIT 300`,
-            [id, `%${esc(q)}%`],
-          )
-        )
-          .filter(r => level(user, r.id) && !dead(r.id))
-          .map(r => ({ id: r.id, links: parse(r.links, []), blocks: parse(r.blocks, {}) })),
+      find = async (where, q) => {
+        const l = new Map();
+        for (const r of await db.all(
+          `SELECT p.id, p.links, b.data FROM pages p LEFT JOIN page_docs d ON d.page_id = p.id LEFT JOIN doc_parts b ON b.page_id = p.id AND b.kind = 'blocks' WHERE p.trashed_at IS NULL AND p.template = 0 AND p.id <> ? AND instr(${where}, ?) ORDER BY p.updated_at DESC, p.id, b.n LIMIT 300`,
+          [id, q],
+        ))
+          l.set(r.id, { links: r.links, data: (l.get(r.id)?.data || '') + (r.data || '') });
+        return [...l]
+          .filter(([x]) => level(user, x) && !dead(x))
+          .map(([x, r]) => ({ id: x, links: parse(r.links, []), blocks: parse(r.data || null, {}) }));
+      },
       cut = (t, i) => (i > 50 ? '…' : '') + t.slice(Math.max(0, i - 50), i + 110).replace(/\s+/g, ' '),
       // 블록마다 글 조각 목록을 넘긴다. 표는 칸마다
       lines = (blocks, f) => {
@@ -676,7 +723,7 @@ async function createStore(db) {
     setBlocks,
     blocksOf,
     addBody,
-    flush,
+    version,
     sweep,
     search,
     mentions,

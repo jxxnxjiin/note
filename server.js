@@ -1,11 +1,6 @@
 'use strict';
-/* 팀 노트 서버: 로그인, API(/api), 실시간(/api/events), 파일(/_blob), 공개 게시(/p, /site), 공개 양식(/f). */
-const http = require('node:http'),
-  fs = require('node:fs'),
-  path = require('node:path'),
-  os = require('node:os'),
-  zlib = require('node:zlib'),
-  crypto = require('node:crypto');
+/* 팀 노트 서버: 로그인, API(/api), 실시간(/api/events), 파일(/_blob, 내용은 R2), 공개 게시(/p, /site), 공개 양식(/f). */
+const crypto = require('node:crypto');
 const { createStore, Bad, bad, none, ID, parse } = require('./store'),
   { createEngine } = require('./engine'),
   auth = require('./auth'),
@@ -17,7 +12,7 @@ const { createStore, Bad, bad, none, ID, parse } = require('./store'),
   { preview } = require('./net-safe'),
   { fromMarkdown } = require('./ydoc'),
   PublicDB = require('./public-db'),
-  { daily } = require('./scripts/backup');
+  { wrap } = require('./db');
 const FORM = ['title', 'text', 'number', 'select', 'multi', 'status', 'date', 'checkbox', 'url', 'email', 'phone', 'place'];
 const katex = require('katex');
 const KIND = {
@@ -30,37 +25,23 @@ const KIND = {
   access: '이 페이지를 보고 싶어 해요.',
   update: '',
 };
-const PUB = path.join(__dirname, 'public');
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-  '.ttf': 'font/ttf',
-  '.webmanifest': 'application/manifest+json',
-};
+const HTML = 'text/html; charset=utf-8';
+// 화면 파일에는 public/_headers의 같은 값이 붙는다
 const CSP =
   "default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; img-src 'self' data: blob: https:; media-src 'self' https: blob:; frame-src https: 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-async function createApp({
-  databaseUrl,
-  uploadDir = './data/uploads',
-  baseUrl = '',
-  trustProxy = false,
-  log = console.log,
-} = {}) {
-  const db = await require('./db').open(databaseUrl),
-    S = await createStore(db);
-  fs.mkdirSync(uploadDir, { recursive: true });
+// env: DB(D1), FILES(R2), ASSETS(public 폴더), SETUP_KEY(처음 관리자 계정을 만들 때 쓰는 열쇠)
+async function createApp(env) {
+  const db = wrap(env.DB),
+    files = env.FILES,
+    S = await createStore(db, files);
   await db.run("INSERT INTO workspace (id, name) VALUES ('main', '팀 노트') ON CONFLICT (id) DO NOTHING");
-  await auth.cleanup(db);
-  let setupKey = Number((await db.get('SELECT COUNT(*) AS n FROM users')).n) ? null : auth.token(12);
+  let fresh = !(await db.get('SELECT 1 AS x FROM users LIMIT 1')), // 아직 관리자 계정이 없다
+    site = ''; // 마지막으로 들어온 https 주소
   const push = await createPush(
     db,
     async () =>
-      (baseUrl.startsWith('https:') && baseUrl) ||
+      site ||
       'mailto:' + ((await db.get("SELECT email FROM users WHERE role = 'admin' AND active = 1"))?.email || 'admin@example.com'),
   );
   const ws = async () => {
@@ -70,18 +51,65 @@ async function createApp({
     wsName = async () => (await ws()).name;
 
   /* ---------- 실시간: 열려 있는 화면마다 연결 하나 ---------- */
-  const conns = new Map(); // cid -> { res, user, presence, docs }
-  const send = (c, ev, data) => c.res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+  const conns = new Map(), // cid -> { write, end, user, presence, docs }
+    utf8 = new TextEncoder();
+  const send = (c, ev, data) => c.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+  function connect(cid, user) {
+    let ctl,
+      open = true;
+    const c = { user, presence: {}, docs: new Set() },
+      drop = () => {
+        open = false;
+        if (conns.get(cid) !== c) return;
+        conns.delete(cid);
+        if (!conns.size) {
+          clearInterval(ping);
+          ping = 0;
+        }
+        peers();
+      };
+    const stream = new ReadableStream(
+      {
+        start: x => {
+          ctl = x;
+        },
+        cancel: drop,
+      },
+      { highWaterMark: 0 },
+    );
+    c.write = t => {
+      if (!open) return;
+      // 받는 쪽이 멈춰 쌓이기만 하면 끊는다. 화면이 다시 연결하면서 빠진 것을 받는다
+      if (ctl.desiredSize < -2000) return c.end();
+      ctl.enqueue(utf8.encode(t));
+    };
+    c.end = () => {
+      if (!open) return;
+      drop();
+      try {
+        ctl.close();
+      } catch {}
+    };
+    conns.get(cid)?.end();
+    conns.set(cid, c);
+    ping ||= setInterval(() => {
+      for (const c of [...conns.values()]) c.write(': ping\n\n');
+    }, 10_000); // 말없이 끊긴 화면은 보내 봐야 알 수 있다
+    send(c, 'hello', {});
+    peers();
+    return new Response(stream, { headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-store' } });
+  }
   const cast = (ev, data, ok) => {
-    for (const c of conns.values()) if (!ok || ok(c)) send(c, ev, data);
+    for (const c of [...conns.values()]) if (!ok || ok(c)) send(c, ev, data);
   };
   const sees = id => c => S.level(c.user, id) > 0,
     toUser = id => c => c.user.id === id;
-  let peerT = 0;
+  let peerT = 0,
+    ping = 0;
   const peers = () => {
     peerT ||= setTimeout(() => {
       peerT = 0;
-      for (const c of conns.values())
+      for (const c of [...conns.values()])
         send(
           c,
           'peers',
@@ -160,77 +188,58 @@ async function createApp({
     if (auto && (!before || before.props !== undefined)) await engine.changed(user, { before, page });
   }
   const engine = createEngine(S, { cast, sendNotif, onPage });
-  const ping = setInterval(() => {
-      for (const c of conns.values()) c.res.write(': ping\n\n');
-    }, 25_000),
-    minute = setInterval(() => {
-      engine.tick().catch(e => console.error('예약 작업 오류:', e.message));
-      S.sweep();
-    }, 60_000),
-    daily = setInterval(() => {
-      auth.cleanup(db).catch(() => {});
-      db.run('DELETE FROM activity WHERE at < ?', [Date.now() - 400 * 864e5]).catch(() => {});
-    }, 864e5);
-  for (const t of [ping, minute, daily]) t.unref();
+  let cleaned = 0;
+  // 1분마다 불린다
+  async function tick(now = Date.now()) {
+    S.sweep();
+    if (now - cleaned > 864e5) {
+      cleaned = now;
+      await auth.cleanup(db).catch(e => console.error('정리 오류:', e.message));
+      await db.run('DELETE FROM activity WHERE at < ?', [now - 400 * 864e5]).catch(e => console.error('정리 오류:', e.message));
+    }
+    await engine.tick(now);
+  }
 
   /* ---------- 요청 도우미 ---------- */
-  const cookie = req => /(?:^|;\s*)tn=([\w-]+)/.exec(req.headers.cookie || '')?.[1];
-  const https = req => baseUrl.startsWith('https:') || (trustProxy && req.headers['x-forwarded-proto'] === 'https');
-  const ipOf = req =>
-    (trustProxy &&
-      String(req.headers['x-forwarded-for'] || '')
-        .split(',')[0]
-        .trim()) ||
-    req.socket.remoteAddress;
-  const origin = req => baseUrl.replace(/\/$/, '') || `${https(req) ? 'https' : 'http'}://${req.headers.host}`;
-  const read = (req, max) =>
-    new Promise((ok, no) => {
-      const b = [];
-      let n = 0;
-      req.on('data', d => {
-        n += d.length;
-        if (n > max) {
-          no(new Bad('too_large', '너무 큽니다', 413));
-          req.resume();
-        } else b.push(d);
-      });
-      req.on('end', () => ok(Buffer.concat(b)));
-      req.on('error', no);
-    });
+  const cookie = req => /(?:^|;\s*)tn=([\w-]+)/.exec(req.headers.get('cookie') || '')?.[1],
+    ipOf = req => req.headers.get('cf-connecting-ip') || '';
+  async function read(req, max) {
+    const b = [];
+    let n = 0;
+    for await (const d of req.body || []) {
+      n += d.length;
+      if (n > max) throw new Bad('too_large', '너무 큽니다', 413);
+      b.push(d);
+    }
+    return Buffer.concat(b).toString('utf8');
+  }
   const body = async (req, max = 3_000_000) => {
-    if (!/^application\/json/.test(req.headers['content-type'] || '')) throw new Bad('invalid_argument', 'JSON만 받습니다', 415);
+    if (!/^application\/json/.test(req.headers.get('content-type') || ''))
+      throw new Bad('invalid_argument', 'JSON만 받습니다', 415);
     try {
-      return JSON.parse((await read(req, max)).toString('utf8'));
+      return JSON.parse(await read(req, max));
     } catch (e) {
       throw e instanceof Bad ? e : new Bad('invalid_argument', 'JSON 형식이 아닙니다');
     }
   };
-  const form = async req => Object.fromEntries(new URLSearchParams((await read(req, 20_000)).toString('utf8')));
-  const json = (res, d, s = 200) => {
-    let b = Buffer.from(JSON.stringify(d ?? null));
-    const h = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
-    if (b.length > 2000 && /\bgzip\b/.test(res.req?.headers['accept-encoding'] || '')) {
-      b = zlib.gzipSync(b, { level: 4 });
-      h['content-encoding'] = 'gzip';
-    }
-    res.writeHead(s, { ...h, 'content-length': b.length });
-    res.end(b);
-  };
-  const html = (res, s, h) => {
-    res.writeHead(s, { 'content-type': MIME['.html'], 'cache-control': 'no-store' });
-    res.end(h);
-  };
-  const go = (res, to, set) => {
-    res.writeHead(303, { location: to, 'cache-control': 'no-store', ...(set ? { 'set-cookie': set } : {}) });
-    res.end();
-  };
-  const setCookie = (req, t) =>
-    `tn=${t || ''}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${t ? 30 * 86400 : 0}${https(req) ? '; Secure' : ''}`;
-  const sameSite = req => {
-    const o = req.headers.origin;
-    if (!o) return req.headers['sec-fetch-site'] !== 'cross-site';
+  const form = async req => Object.fromEntries(new URLSearchParams(await read(req, 20_000)));
+  const reply = (b, type, cache = 'no-store', status = 200, more) =>
+      new Response(b, { status, headers: { 'content-type': type, 'cache-control': cache, ...more } }),
+    json = (d, s = 200) => reply(JSON.stringify(d ?? null), 'application/json; charset=utf-8', 'no-store', s),
+    html = (s, h, more) => reply(h, HTML, 'no-store', s, more),
+    go = (to, set) =>
+      new Response(null, {
+        status: 303,
+        headers: { location: to, 'cache-control': 'no-store', ...(set ? { 'set-cookie': set } : {}) },
+      }),
+    asset = p => env.ASSETS.fetch('https://assets' + p);
+  const setCookie = (url, t) =>
+    `tn=${t || ''}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${t ? 30 * 86400 : 0}${url.protocol === 'https:' ? '; Secure' : ''}`;
+  const sameSite = (req, url) => {
+    const o = req.headers.get('origin');
+    if (!o) return req.headers.get('sec-fetch-site') !== 'cross-site';
     try {
-      return new URL(o).host === req.headers.host || (!!baseUrl && new URL(o).host === new URL(baseUrl).host);
+      return new URL(o).host === url.host;
     } catch {
       return false;
     }
@@ -268,30 +277,18 @@ async function createApp({
         ? { ...p, html: Render.html(blocks.main, { frags: blocks.frags, page: i => ({ title: t(i) }), person: i => who.get(i) }) }
         : { ...p, text: body, blocks };
   };
-  async function api(req, res, url, user) {
+  async function api(req, url, user) {
     const [, , area, id, act] = url.pathname.split('/').map(decodeURIComponent),
       m = req.method,
       q = url.searchParams,
       on = (a, b) => area === a && m === b,
       A = async max => body(req, max),
-      idx = async d => json(res, d);
+      idx = d => json(d);
     if (id && !ID.test(id)) throw bad('주소가 올바르지 않습니다', 404);
     if (on('events', 'GET')) {
       const cid = q.get('cid') || '';
       if (!/^[\w-]{8,40}$/.test(cid)) throw bad('연결 번호가 없습니다');
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
-      conns.get(cid)?.res.end();
-      const c = { res, user, presence: {}, docs: new Set() };
-      conns.set(cid, c);
-      send(c, 'hello', {});
-      peers();
-      req.on('close', () => {
-        if (conns.get(cid) === c) {
-          conns.delete(cid);
-          peers();
-        }
-      });
-      return;
+      return connect(cid, user);
     }
     // 자동화는 만든 사람의 권한으로 돈다. 새로 만들거나 고친 자동화의 주인은 보낸 값과 상관없이 지금 이 사람이다
     const signed = (d, was) => {
@@ -307,7 +304,8 @@ async function createApp({
     if (on('live', 'POST')) {
       const d = await A(20_000),
         c = conn(d);
-      if (c) {
+      if (c && d.leave) c.end();
+      else if (c) {
         if (d.presence && typeof d.presence === 'object') {
           c.presence = {
             p: ID.test(d.presence.p || '') && S.level(user, d.presence.p) ? d.presence.p : null,
@@ -336,9 +334,10 @@ async function createApp({
       if (m === 'POST' && !act) {
         const p = S.tree.get(id) && (await db.get('SELECT settings FROM pages WHERE id = ?', [id]));
         if (p && parse(p.settings, {}).locked) throw new Bad('locked', '잠긴 페이지입니다', 423);
-        await S.applyDoc(user, id, d.u);
-        S.logBody(user, id);
+        const { saved } = await S.applyDoc(user, id, d.u);
         cast('y', { id, u: d.u, cid: d.cid }, c => c.docs.has(id) && c !== conn(d));
+        await saved;
+        S.logBody(user, id);
         return idx({});
       }
     }
@@ -484,7 +483,7 @@ async function createApp({
       }
     }
     if (area === 'versions' && id && m === 'GET') {
-      const v = await db.get('SELECT * FROM page_versions WHERE id = ?', [id]);
+      const v = await S.version(id);
       if (!v) throw none();
       S.need(user, v.page_id, 1);
       return idx({ state: v.state, title: v.title, at: v.created_at });
@@ -605,7 +604,7 @@ async function createApp({
         await db.run('UPDATE users SET active = ? WHERE id = ?', [d.active ? 1 : 0, id]);
         if (!d.active) await auth.endAll(db, id);
       }
-      for (const c of [...conns.values()]) if (c.user.id === id) c.res.end();
+      for (const c of [...conns.values()]) if (c.user.id === id) c.end();
       S.audit(user, '팀원 권한 변경', id);
       cast('members', await members());
       return idx({});
@@ -621,7 +620,7 @@ async function createApp({
         page: d.page ? `${d.page}:${['view', 'comment', 'edit'].includes(d.level) ? d.level : 'view'}` : null,
       });
       S.audit(user, '초대 링크 만듦');
-      return idx({ url: `${origin(req)}/invite/${t}` });
+      return idx({ url: `${url.origin}/invite/${t}` });
     }
     if (on('totp', 'POST')) {
       const d = await A(2000),
@@ -686,10 +685,7 @@ async function createApp({
         return idx({ token: await auth.apiToken(db, user.id, String((await A()).name || 'API').slice(0, 60)) });
       }
       if (m === 'DELETE' && id) {
-        await db.run('DELETE FROM api_tokens WHERE user_id = ? AND token_hash LIKE ?', [
-          user.id,
-          id.replace(/[^0-9a-f]/g, '') + '%',
-        ]);
+        await db.run('DELETE FROM api_tokens WHERE user_id = ? AND substr(token_hash, 1, 16) = ?', [user.id, id]);
         return idx({});
       }
     }
@@ -702,24 +698,27 @@ async function createApp({
       );
     }
     if (on('files', 'POST')) {
-      const b = await read(req, 100 * 1024 * 1024),
+      // 메모리에 올리지 않고 R2로 바로 흘려보낸다
+      const size = Number(req.headers.get('content-length')),
         name = String(q.get('name') || '파일').slice(0, 200),
         pg = q.get('page');
       if (pg) S.need(user, pg, 2);
-      if (!b.length) throw bad('빈 파일입니다');
+      if (!size || !req.body) throw bad('빈 파일입니다');
+      if (size > 100 * 1024 * 1024) throw new Bad('too_large', '너무 큽니다', 413);
       const fid = crypto.randomBytes(16).toString('hex'),
-        mime = sniff(b, name);
-      await fs.promises.writeFile(path.join(uploadDir, fid), b);
+        key = 'files/' + fid;
+      await files.put(key, req.body.pipeThrough(new FixedLengthStream(size)));
+      const mime = sniff(Buffer.from(await (await files.get(key, { range: { offset: 0, length: 16 } })).arrayBuffer()), name);
       await db.run('INSERT INTO files (id, page_id, name, mime, size, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [
         fid,
         pg || null,
         name,
         mime,
-        b.length,
+        size,
         user.id,
         Date.now(),
       ]);
-      return idx({ id: fid, url: '/_blob/' + fid, name, mime, size: b.length });
+      return idx({ id: fid, url: '/_blob/' + fid, name, mime, size });
     }
     throw none();
   }
@@ -735,32 +734,28 @@ async function createApp({
     }));
 
   /* ---------- 화면 주소 ---------- */
-  async function route(req, res) {
-    const url = new URL(req.url, 'http://x'),
-      p = url.pathname,
+  async function route(req, url) {
+    const p = url.pathname,
       get = req.method === 'GET' || req.method === 'HEAD';
-    if (!get && !req.headers.authorization && !sameSite(req)) throw new Bad('forbidden', '다른 사이트에서 보낸 요청입니다', 403);
+    if (!get && !req.headers.get('authorization') && !sameSite(req, url))
+      throw new Bad('forbidden', '다른 사이트에서 보낸 요청입니다', 403);
     if (p === '/healthz') {
       await db.get('SELECT 1 AS x');
-      return json(res, { ok: true, db: db.kind });
+      return json({ ok: true });
     }
-    if (get && p === '/theme.css') {
-      res.writeHead(200, { 'content-type': MIME['.css'], 'cache-control': 'no-cache' });
-      return res.end(theme.css((await ws()).color));
-    }
-    if (get && /^\/icon-(180|192|512)\.png$/.test(p)) {
-      // 아이폰과 안드로이드의 홈 화면 아이콘. 메인 색을 따라간다
-      res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-cache' });
-      return res.end(theme.icon(Number(p.slice(6, 9)), (await ws()).color));
-    }
-    if (get && (p === '/icon.svg' || p === '/app.webmanifest')) {
-      res.writeHead(200, { 'content-type': MIME[path.extname(p)], 'cache-control': 'no-cache' });
-      return res.end(fs.readFileSync(path.join(PUB, p), 'utf8').replaceAll(theme.DEFAULT, theme.derive((await ws()).color).main));
-    }
+    if (get && p === '/theme.css') return reply(theme.css((await ws()).color), 'text/css; charset=utf-8', 'no-cache');
+    // 아이폰과 안드로이드의 홈 화면 아이콘. 메인 색을 따라간다
+    if (get && /^\/icon-(180|192|512)\.png$/.test(p))
+      return reply(theme.icon(Number(p.slice(6, 9)), (await ws()).color), 'image/png', 'no-cache');
+    if (get && (p === '/icon.svg' || p === '/app.webmanifest'))
+      return reply(
+        (await (await asset(p)).text()).replaceAll(theme.DEFAULT, theme.derive((await ws()).color).main),
+        p === '/icon.svg' ? 'image/svg+xml' : 'application/manifest+json',
+        'no-cache',
+      );
     // 로그인 없이 보는 곳: 게시된 페이지와 공개 양식
     if (get && p === '/site')
       return html(
-        res,
         200,
         pages.site(
           await wsName(),
@@ -773,15 +768,13 @@ async function createApp({
       const h = await publicPage(p.split('/')[2], p.split('/')[3], url.searchParams);
       if (!h)
         return html(
-          res,
           404,
           pages.message(await wsName(), '게시된 페이지를 찾을 수 없어요', '게시가 취소되었거나 주소가 바뀌었을 수 있어요.'),
         );
-      if (!h.index) res.setHeader('x-robots-tag', 'noindex');
-      return html(res, 200, h.html);
+      return html(200, h.html, h.index ? {} : { 'x-robots-tag': 'noindex' });
     }
-    if (p.startsWith('/f/')) return publicForm(req, res, p.split('/')[2], p.split('/')[3], get);
-    const bearer = /^Bearer (tn_[\w-]+)$/.exec(req.headers.authorization || '')?.[1],
+    if (p.startsWith('/f/')) return publicForm(req, p.split('/')[2], p.split('/')[3], get);
+    const bearer = /^Bearer (tn_[\w-]+)$/.exec(req.headers.get('authorization') || '')?.[1],
       user = bearer ? await auth.userOfToken(db, bearer) : await auth.userOf(db, cookie(req));
     if (get && p.startsWith('/_blob/')) {
       const id = p.slice(7),
@@ -789,7 +782,7 @@ async function createApp({
       if (!f || !(await canFile(user, f))) throw bad('없는 파일입니다', 404);
       const inline = /^(image\/(png|jpeg|gif|webp)|video\/|audio\/|application\/pdf$)/.test(f.mime),
         size = Number(f.size),
-        r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+        r = /^bytes=(\d*)-(\d*)$/.exec(req.headers.get('range') || '');
       const h = {
         'content-type': f.mime,
         'cache-control': 'private, max-age=86400',
@@ -803,75 +796,71 @@ async function createApp({
         a = r[1] ? +r[1] : Math.max(0, size - +r[2]);
         z = r[1] && r[2] ? Math.min(+r[2], size - 1) : size - 1;
         if (a > z) {
-          res.writeHead(416, { 'content-range': `bytes */${size}` });
-          return res.end();
+          return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } });
         }
         h['content-range'] = `bytes ${a}-${z}/${size}`;
       }
-      res.writeHead(h['content-range'] ? 206 : 200, { ...h, 'content-length': z - a + 1 });
-      return req.method === 'HEAD'
-        ? res.end()
-        : fs
-            .createReadStream(path.join(uploadDir, id), { start: a, end: z })
-            .on('error', () => res.destroy())
-            .pipe(res);
+      const o = req.method === 'HEAD' ? null : await files.get('files/' + id, { range: { offset: a, length: z - a + 1 } });
+      if (req.method !== 'HEAD' && !o) throw bad('없는 파일입니다', 404);
+      return new Response(o && o.body.pipeThrough(new FixedLengthStream(z - a + 1)), {
+        status: h['content-range'] ? 206 : 200,
+        headers: h,
+      });
     }
     if (p.startsWith('/api/')) {
       if (!user) throw new Bad('signed_out', '로그인이 필요합니다', 401);
-      return api(req, res, url, user);
+      return api(req, url, user);
     }
 
     // 처음 설정, 로그인, 초대
-    const start = async id => go(res, '/', setCookie(req, await auth.startSession(db, id)));
+    const start = async id => go('/', setCookie(url, await auth.startSession(db, id)));
     if (p === '/setup') {
-      if (!setupKey) return go(res, '/');
+      if (!fresh) return go('/');
       const key = url.searchParams.get('key') || '';
-      if (key !== setupKey)
+      if (!env.SETUP_KEY || key !== env.SETUP_KEY)
         return html(
-          res,
           403,
-          pages.message('팀 노트', '설정 주소를 확인해 주세요', '서버를 켠 화면에 나온 주소로 들어와야 합니다.'),
+          pages.message('팀 노트', '설정 주소를 확인해 주세요', '배포할 때 정한 SETUP_KEY를 주소 끝의 key에 적어야 합니다.'),
         );
-      if (get) return html(res, 200, pages.setup());
+      if (get) return html(200, pages.setup());
       const f = await form(req);
       try {
-        const id = await auth.createUser(db, { ...f, role: 'admin' });
-        setupKey = null;
+        const id = await db.lock('setup', async () => {
+          if (!fresh) throw new Error('이미 설정을 마쳤습니다.');
+          const id = await auth.createUser(db, { ...f, role: 'admin' });
+          fresh = false;
+          return id;
+        });
         const team = String(f.team || '')
           .trim()
           .slice(0, 40);
         if (team) await db.run("UPDATE workspace SET name = ? WHERE id = 'main'", [team]);
         return start(id);
       } catch (e) {
-        return html(res, 400, pages.setup(e.message, f));
+        return html(400, pages.setup(e.message, f));
       }
     }
     if (p === '/login') {
       if (get)
         return user
-          ? go(res, '/')
-          : setupKey
+          ? go('/')
+          : fresh
             ? html(
-                res,
                 200,
-                pages.message(
-                  '팀 노트',
-                  '아직 설정 전이에요',
-                  '서버를 켠 화면에 나온 설정 주소로 들어와 관리자 계정을 먼저 만들어 주세요.',
-                ),
+                pages.message('팀 노트', '아직 설정 전이에요', '/setup?key=... 주소로 들어와 관리자 계정을 먼저 만들어 주세요.'),
               )
-            : html(res, 200, pages.login(await wsName()));
+            : html(200, pages.login(await wsName()));
       const f = await form(req);
       if (limited(ipOf(req)))
-        return html(res, 429, pages.login(await wsName(), '시도가 너무 많아요. 15분 뒤에 다시 해 주세요.', f.email));
+        return html(429, pages.login(await wsName(), '시도가 너무 많아요. 15분 뒤에 다시 해 주세요.', f.email));
       const id = await auth.login(db, f.email, f.password);
-      if (!id) return html(res, 401, pages.login(await wsName(), '이메일이나 비밀번호가 맞지 않아요.', f.email));
+      if (!id) return html(401, pages.login(await wsName(), '이메일이나 비밀번호가 맞지 않아요.', f.email));
       if ((await db.get('SELECT totp FROM users WHERE id = ?', [id])).totp) {
         // 비밀번호는 맞았다. 5분 안에 인증 코드까지 맞아야 로그인된다
         const t = auth.token(24);
         for (const [k, x] of tickets) if (x.until < Date.now()) tickets.delete(k);
         tickets.set(t, { id, n: 0, until: Date.now() + 5 * 60e3 });
-        return html(res, 200, pages.code(await wsName(), t));
+        return html(200, pages.code(await wsName(), t));
       }
       tries.delete(ipOf(req));
       return start(id);
@@ -880,20 +869,20 @@ async function createApp({
       const f = await form(req),
         t = tickets.get(String(f.ticket));
       if (!t || t.until < Date.now())
-        return html(res, 401, pages.login(await wsName(), '시간이 지났어요. 처음부터 다시 로그인해 주세요.'));
+        return html(401, pages.login(await wsName(), '시간이 지났어요. 처음부터 다시 로그인해 주세요.'));
       if (++t.n > 5) {
         tickets.delete(String(f.ticket));
-        return html(res, 429, pages.login(await wsName(), '코드가 여러 번 맞지 않았어요. 처음부터 다시 로그인해 주세요.'));
+        return html(429, pages.login(await wsName(), '코드가 여러 번 맞지 않았어요. 처음부터 다시 로그인해 주세요.'));
       }
       if (!(await auth.totpUse(db, t.id, f.code)))
-        return html(res, 401, pages.code(await wsName(), f.ticket, '코드가 맞지 않아요. 새로 바뀐 숫자로 다시 적어 주세요.'));
+        return html(401, pages.code(await wsName(), f.ticket, '코드가 맞지 않아요. 새로 바뀐 숫자로 다시 적어 주세요.'));
       tickets.delete(String(f.ticket));
       tries.delete(ipOf(req));
       return start(t.id);
     }
     if (p === '/logout' && !get) {
       await auth.endSession(db, cookie(req));
-      return go(res, '/login', setCookie(req, ''));
+      return go('/login', setCookie(url, ''));
     }
     if (p.startsWith('/invite/')) {
       const t = p.slice(8),
@@ -901,7 +890,6 @@ async function createApp({
         name = await wsName();
       if (!inv)
         return html(
-          res,
           404,
           pages.message(name, '쓸 수 없는 링크예요', '이미 썼거나 7일이 지났습니다. 관리자에게 새 링크를 요청해 주세요.'),
         );
@@ -909,18 +897,10 @@ async function createApp({
         inv.user_id
           ? pages.reset(`${inv.user_name}님의 새 비밀번호`, err)
           : pages.join(`${name}에 오신 걸 환영해요`, '계정을 만들면 바로 시작할 수 있어요.', err, '가입하기', f);
-      if (get) return html(res, 200, view());
+      if (get) return html(200, view());
       const f = await form(req);
       try {
-        const id = await db.tx(async tx => {
-          await auth.useInvite(tx, t);
-          if (inv.user_id) {
-            await auth.setPassword(tx, inv.user_id, f.password);
-            await auth.endAll(tx, inv.user_id);
-            return inv.user_id;
-          }
-          return auth.createUser(tx, { ...f, role: inv.role });
-        });
+        const id = await auth.useInvite(db, t, f);
         if (inv.page_id && !inv.user_id) {
           const [pid, lv] = inv.page_id.split(':'),
             pg = await S.get(pid);
@@ -933,63 +913,23 @@ async function createApp({
           }
         }
         cast('members', await members());
-        if (inv.user_id && (await db.get('SELECT totp FROM users WHERE id = ?', [id])).totp) return go(res, '/login'); // 비밀번호만 새로 정했다. 2단계 인증은 그대로 거친다
+        if (inv.user_id && (await db.get('SELECT totp FROM users WHERE id = ?', [id])).totp) return go('/login'); // 비밀번호만 새로 정했다. 2단계 인증은 그대로 거친다
         return start(id);
       } catch (e) {
-        return html(res, 400, view(e.message, f));
+        return html(400, view(e.message, f));
       }
     }
     if (!get) throw new Bad('invalid_argument', '없는 주소입니다', 404);
     if (p === '/') {
-      if (!user) return go(res, '/login');
-      return file(req, res, 'index.html');
+      if (!user) return go('/login');
+      return reply(await (await asset('/index.html')).text(), HTML, 'no-cache');
     }
-    return file(req, res, p.slice(1));
-  }
-  // 화면 파일: 압축해서 보내고, 바뀌지 않았으면 다시 보내지 않는다
-  const packed = new Map();
-  function file(req, res, name) {
-    const f = path.join(PUB, path.normalize(decodeURIComponent(name))),
-      ext = path.extname(f),
-      st = f.startsWith(PUB + path.sep) && MIME[ext] && fs.statSync(f, { throwIfNoEntry: false });
-    if (!st?.isFile()) throw bad('없는 주소입니다', 404);
-    const tag = `"${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}"`,
-      text = !/^\.(woff2?|ttf)$/.test(ext),
-      enc =
-        text && /\bbr\b/.test(req.headers['accept-encoding'] || '')
-          ? 'br'
-          : text && /\bgzip\b/.test(req.headers['accept-encoding'] || '')
-            ? 'gzip'
-            : '',
-      h = {
-        'content-type': MIME[ext],
-        etag: tag,
-        'cache-control': /^\/?vendor\/[ac]\//.test(name) ? 'public, max-age=31536000, immutable' : 'no-cache',
-        ...(text ? { vary: 'accept-encoding' } : {}),
-      };
-    if (req.headers['if-none-match'] === tag) {
-      res.writeHead(304, h);
-      return res.end();
-    }
-    if (!enc) {
-      res.writeHead(200, h);
-      return req.method === 'HEAD' ? res.end() : fs.createReadStream(f).pipe(res);
-    }
-    const k = enc + f + tag;
-    if (!packed.has(k)) {
-      const b = fs.readFileSync(f);
-      packed.set(
-        k,
-        enc === 'br' ? zlib.brotliCompressSync(b, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } }) : zlib.gzipSync(b),
-      );
-    }
-    res.writeHead(200, { ...h, 'content-encoding': enc, 'content-length': packed.get(k).length });
-    res.end(req.method === 'HEAD' ? undefined : packed.get(k));
+    throw bad('없는 주소입니다', 404);
   }
   function sniff(b, name) {
     // 화면에서 바로 여는 형식은 내용까지 확인하고, 나머지는 내려받기로만 준다
     const h = b.toString('latin1', 0, 16),
-      ext = path.extname(name).toLowerCase();
+      ext = /\.\w+$/.exec(name)?.[0].toLowerCase();
     if (h.startsWith('\x89PNG')) return 'image/png';
     if (h.startsWith('\xff\xd8\xff')) return 'image/jpeg';
     if (/^GIF8[79]a/.test(h)) return 'image/gif';
@@ -1159,18 +1099,18 @@ async function createApp({
     };
   }
   // 공개 양식: 데이터베이스의 양식 보기에서 공개를 켜면 /f/{데이터베이스}/{열쇠} 로 받는다
-  async function publicForm(req, res, dbId, key, get) {
+  async function publicForm(req, dbId, key, get) {
     const d = ID.test(dbId || '') && (await S.get(dbId)),
       v = d && !S.dead(d.id) && d.def?.views.find(x => x.type === 'form' && x.open && x.key && x.key === key),
       name = await wsName();
-    if (!v) return html(res, 404, pages.message(name, '닫힌 양식이에요', '이 양식은 더 이상 응답을 받지 않습니다.'));
+    if (!v) return html(404, pages.message(name, '닫힌 양식이에요', '이 양식은 더 이상 응답을 받지 않습니다.'));
     const qs = (v.questions || d.def.props.map(p => ({ p: p.id })))
       .map(q => ({ ...q, prop: d.def.props.find(p => p.id === q.p) }))
       .filter(q => q.prop && !q.off && FORM.includes(q.prop.type));
-    if (get) return html(res, 200, pages.form(d, v, qs));
+    if (get) return html(200, pages.form(d, v, qs));
     if (limited('form:' + ipOf(req), 60))
-      return html(res, 429, pages.message(name, '잠시 뒤 다시 보내 주세요', '짧은 시간에 너무 많은 응답이 왔어요.'));
-    const f = new URLSearchParams((await read(req, 500_000)).toString('utf8')),
+      return html(429, pages.message(name, '잠시 뒤 다시 보내 주세요', '짧은 시간에 너무 많은 응답이 왔어요.'));
+    const f = new URLSearchParams(await read(req, 500_000)),
       props = {};
     let title = '',
       err = '';
@@ -1198,7 +1138,7 @@ async function createApp({
         if (/^\d{4}-\d\d-\d\d$/.test(a[0])) props[p.id] = { s: a[0] };
       } else props[p.id] = a[0];
     }
-    if (err) return html(res, 400, pages.form(d, v, qs, err, f));
+    if (err) return html(400, pages.form(d, v, qs, err, f));
     const owner =
       (await db.get('SELECT id, name, role FROM users WHERE id = ?', [d.by])) ||
       (await db.get("SELECT id, name, role FROM users WHERE role = 'admin' AND active = 1"));
@@ -1208,91 +1148,43 @@ async function createApp({
     );
     await onPage(owner, { before: null, page: row });
     if (v.notify !== false) await sendNotif(owner.id, 'form', row.id, null, d.title);
-    return html(res, 200, pages.message(name, v.thanks || '보냈어요. 고맙습니다!', ''));
+    return html(200, pages.message(name, v.thanks || '보냈어요. 고맙습니다!', ''));
   }
 
-  const server = http.createServer(async (req, res) => {
-    res.setHeader('content-security-policy', CSP);
-    res.setHeader('x-content-type-options', 'nosniff');
-    res.setHeader('referrer-policy', 'same-origin');
-    try {
-      await route(req, res);
-    } catch (e) {
-      const fk = /FOREIGN KEY|foreign key/.test(e.message || ''),
-        b =
-          e instanceof Bad
-            ? e
-            : e instanceof URIError
-              ? new Bad('invalid_argument', '주소가 올바르지 않습니다')
-              : fk
-                ? new Bad('invalid_argument', '연결된 문서나 팀원을 찾을 수 없습니다')
-                : null;
-      if (!b) console.error(req.method, req.url.split('?')[0], e);
-      if (res.headersSent) return res.destroy();
-      json(
-        res,
-        { code: b ? b.code : 'unavailable', message: b ? b.message : '서버 오류가 났습니다', ...(b?.extra || {}) },
-        b ? b.status : 500,
-      );
-    }
-  });
   return {
-    server,
-    db,
-    S,
-    engine,
-    setupKey: () => setupKey,
-    close: async () => {
-      clearInterval(ping);
-      clearInterval(minute);
-      await S.flush();
-      clearInterval(daily);
-      clearTimeout(peerT);
-      for (const c of conns.values()) c.res.end();
-      server.closeAllConnections();
-      await new Promise(r => server.close(r));
-      await db.close();
+    tick,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.protocol === 'https:') site = url.origin;
+      let r;
+      try {
+        r = await route(req, url);
+      } catch (e) {
+        const m = e.message || '',
+          b =
+            e instanceof Bad
+              ? e
+              : e instanceof URIError
+                ? new Bad('invalid_argument', '주소가 올바르지 않습니다')
+                : /FOREIGN KEY/i.test(m)
+                  ? new Bad('invalid_argument', '연결된 문서나 팀원을 찾을 수 없습니다')
+                  : /TOOBIG|too big/i.test(m)
+                    ? new Bad('too_large', '너무 큽니다', 413)
+                    : null;
+        if (!b) console.error(req.method, url.pathname, e);
+        r = json(
+          { code: b ? b.code : 'unavailable', message: b ? b.message : '서버 오류가 났습니다', ...(b?.extra || {}) },
+          b ? b.status : 500,
+        );
+      }
+      for (const [k, v] of [
+        ['content-security-policy', CSP],
+        ['x-content-type-options', 'nosniff'],
+        ['referrer-policy', 'same-origin'],
+      ])
+        if (!r.headers.has(k)) r.headers.set(k, v);
+      return r;
     },
   };
 }
 module.exports = { createApp };
-
-if (require.main === module)
-  (async () => {
-    try {
-      process.loadEnvFile(path.join(__dirname, '.env'));
-      if (process.env.TZ) process.env.TZ = String(process.env.TZ); // 파일에서 읽은 시간대를 바로 적용한다
-    } catch {}
-    const E = process.env,
-      port = Number(E.PORT) || 3000,
-      app = await createApp({
-        databaseUrl: E.DATABASE_URL || undefined,
-        uploadDir: E.UPLOAD_DIR || undefined,
-        baseUrl: E.BASE_URL || '',
-        trustProxy: E.TRUST_PROXY === '1',
-      });
-    app.server.listen(port, () => {
-      const at = E.BASE_URL || `http://localhost:${port}`;
-      console.log(`팀 노트가 켜졌어요: ${at}  (DB: ${app.db.kind})`);
-      // 도메인을 연결하기 전이라도 같은 와이파이에 있는 기기는 이 주소로 들어올 수 있다
-      if (!E.BASE_URL)
-        for (const n of Object.values(os.networkInterfaces())
-          .flat()
-          .filter(n => n.family === 'IPv4' && !n.internal))
-          console.log(`  같은 와이파이의 다른 기기에서는: http://${n.address}:${port}`);
-      if (app.setupKey()) console.log(`\n처음 한 번, 이 주소에서 관리자 계정을 만드세요:\n  ${at}/setup?key=${app.setupKey()}\n`);
-    });
-    const save = () =>
-      daily(app.db, E.DATABASE_URL).then(
-        f => f && console.log('백업했어요:', path.relative(process.cwd(), f)),
-        e => console.error('저절로 백업하지 못했어요:', e.message),
-      );
-    if (E.BACKUP !== '0') {
-      save();
-      setInterval(save, 6 * 3600e3).unref();
-    }
-    for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => app.close().then(() => process.exit(0)));
-  })().catch(e => {
-    console.error('시작하지 못했어요:', e.message);
-    process.exit(1);
-  });

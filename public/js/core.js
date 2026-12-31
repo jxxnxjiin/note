@@ -795,6 +795,10 @@ const TN = (() => {
     if (ok) $('offline').hidden = true;
     else netT = setTimeout(() => ($('offline').hidden = false), 1500);
   };
+  // 창을 닫으면 바로 자리를 비운다. 뒤로 가기로 살아 돌아오면 EventSource가 다시 연결한다
+  addEventListener('pagehide', () =>
+    navigator.sendBeacon('/api/live', new Blob([JSON.stringify({ cid: CID, leave: true })], { type: 'application/json' })),
+  );
   addEventListener('visibilitychange', () => {
     presence = { ...presence, away: document.hidden };
     if (ready) live();
