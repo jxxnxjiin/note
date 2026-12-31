@@ -9,7 +9,8 @@ const TN = (() => {
     dots: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>',
     search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
     board: '<rect x="4" y="4" width="6.5" height="16" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="10" rx="1.5"/>',
-    graph: '<circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="9" r="2.5"/><circle cx="10" cy="18" r="2.5"/><path d="M8.5 7.500l7 1M7 9.300l2.200 6.300M16.300 10.900l-4.600 5.300"/>',
+    graph:
+      '<circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="9" r="2.5"/><circle cx="10" cy="18" r="2.5"/><path d="M8.5 7.500l7 1M7 9.300l2.200 6.300M16.300 10.900l-4.600 5.300"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c5 5 5 12 0 17M12 3.5c-5 5-5 12 0 17"/>',
     trash: '<path d="M4.5 7h15M9 7V4.5h6V7M6.5 7l1 12.5h9l1-12.5"/>',
     in: '<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/>',
@@ -438,7 +439,10 @@ const TN = (() => {
     }
   }
   const set = (id, d) => quiet(patch(id, d));
+  // 새 페이지는 나만 본다. 상위 페이지가 있으면 그 권한을 따르고, access를 정해 주면(null은 팀 모두) 그대로 쓴다
+  const onlyMe = () => ({ team: 'none', users: { [me.id]: 'full' } });
   async function create(d) {
+    if (!d.parent && !('access' in d)) d = { ...d, access: onlyMe() };
     const id = d.id || 'p_' + rid(14),
       par = d.parent ?? null,
       ord = d.ord ?? Math.max(0, ...kids(par).map(p => p.ord)) + 1,
@@ -795,6 +799,10 @@ const TN = (() => {
     if (ok) $('offline').hidden = true;
     else netT = setTimeout(() => ($('offline').hidden = false), 1500);
   };
+  // 창을 닫으면 바로 자리를 비운다. 뒤로 가기로 살아 돌아오면 EventSource가 다시 연결한다
+  addEventListener('pagehide', () =>
+    navigator.sendBeacon('/api/live', new Blob([JSON.stringify({ cid: CID, leave: true })], { type: 'application/json' })),
+  );
   addEventListener('visibilitychange', () => {
     presence = { ...presence, away: document.hidden };
     if (ready) live();
@@ -867,6 +875,7 @@ const TN = (() => {
     canEdit,
     patch,
     set,
+    onlyMe,
     create,
     setPrefs,
     onChange,

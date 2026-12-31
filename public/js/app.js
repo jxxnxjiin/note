@@ -586,8 +586,7 @@ const App = (() => {
           const i = V.mention(t, name);
           return i < 0 ? [t] : [t.slice(0, i), el('mark', {}, t.slice(i, i + name.length)), t.slice(i + name.length)];
         },
-        line = (p, l, btn) =>
-          el('div.bl', {}, el('a', { href: `#${p.id}/b/${l.block}` }, say(l.text)), btn ? btn(p, l) : null),
+        line = (p, l, btn) => el('div.bl', {}, el('a', { href: `#${p.id}/b/${l.block}` }, say(l.text)), btn ? btn(p, l) : null),
         part = (k, label, list, btn) =>
           list.length
             ? el(
@@ -635,9 +634,7 @@ const App = (() => {
           part(
             'loose',
             '연결 없이 이름만 나온 페이지',
-            found.loose
-              .map(x => ({ p: P.get(x.id), lines: x.lines }))
-              .filter(x => x.p && !gone(x.p) && !x.p.links?.includes(id)),
+            found.loose.map(x => ({ p: P.get(x.id), lines: x.lines })).filter(x => x.p && !gone(x.p) && !x.p.links?.includes(id)),
             connect,
           ),
         ].filter(Boolean),
@@ -943,7 +940,7 @@ const App = (() => {
     if (!p) return [];
     const f = (TN.prefs.fav || []).includes(id);
     return [
-      el('button.btn.quiet.shr', { onclick: () => share(id) }, p.pub ? '게시됨' : '공유'),
+      el('button.btn.quiet.shr', { onclick: () => share(id) }, !p.pub && solo(p) ? ic('lock') : null, p.pub ? '게시됨' : '공유'),
       el('button.ib', { 'aria-label': '댓글', onclick: () => comments(id) }, ic('chat')),
       el(
         'button.ib' + (f ? '.on' : ''),
@@ -994,7 +991,7 @@ const App = (() => {
         pagePick(
           '어디로 옮길까요?',
           x => !bad.has(x.id) && canEdit(x.id) && (x.kind !== 'database' || pg),
-          to => set(id, { parent: to, ord: Math.max(0, ...kids(to).map(k => k.ord)) + 1 }),
+          to => moveIn(id, to),
           el(
             'button.hit',
             {
@@ -1055,6 +1052,17 @@ const App = (() => {
       ].filter(Boolean),
     );
   }
+  // 나만 보는 페이지인가. 따로 정한 권한이 없으면 가장 가까운 상위 페이지의 것을 본다
+  const solo = p => {
+    const a = [...path(p)].reverse().find(x => x.access)?.access;
+    return !!a && (a.team || 'none') === 'none' && !Object.keys(a.users || {}).some(u => u !== TN.me.id);
+  };
+  async function moveIn(id, to) {
+    await set(id, { parent: to, ord: Math.max(0, ...kids(to).map(k => k.ord)) + 1 });
+    const p = P.get(id);
+    if (p?.access && p.parent === to && solo(p) && !solo(P.get(to)))
+      toast('옮겼어요. 아직 나만 볼 수 있어요', '함께 보기', () => set(id, { access: null }));
+  }
   async function dup(id) {
     const p = P.get(id);
     toast('복제하는 중이에요…');
@@ -1071,6 +1079,7 @@ const App = (() => {
         template: x.template,
         ord: t ? undefined : x.ord,
         ...(x.kind === 'page' ? { doc: x.id } : {}),
+        ...(parent && x.access ? { access: copy(x.access) } : {}), // 일부만 보는 하위 페이지는 사본도 그 사람들만 본다
       });
       for (const k of kids(x.id)) await copyOne(k, n);
       return n;
@@ -1576,15 +1585,31 @@ const App = (() => {
       };
     const draw = () =>
       box.replaceChildren(
-        p.access
-          ? ''
-          : el(
-              'p.sub',
+        solo(P.get(id)) && full
+          ? el(
+              'div.srow',
               {},
-              from
-                ? `‘${title(from)}’의 권한을 따르고 있어요. 아래에서 바꾸면 이 페이지만 따로 정해집니다.`
-                : '팀 모두가 편집할 수 있어요.',
-            ),
+              el('span.sub', {}, '지금은 나만 볼 수 있어요.'),
+              el(
+                'button.btn.go',
+                {
+                  onclick: () => {
+                    a.team = 'edit';
+                    save().then(() => share(id));
+                  },
+                },
+                '팀에 공유',
+              ),
+            )
+          : p.access
+            ? ''
+            : el(
+                'p.sub',
+                {},
+                from
+                  ? `‘${title(from)}’의 권한을 따르고 있어요. 아래에서 바꾸면 이 페이지만 따로 정해집니다.`
+                  : '팀 모두가 편집할 수 있어요.',
+              ),
         el(
           'div.srow',
           {},
@@ -1599,7 +1624,7 @@ const App = (() => {
             '팀 전체 권한',
           ),
         ),
-        Object.keys(a.users)
+        ...Object.keys(a.users)
           .filter(u => TN.who(u))
           .map(u =>
             el(
@@ -1691,7 +1716,7 @@ const App = (() => {
                 ic('lock'),
                 '나만 보기',
               ),
-              p.access
+              p.access && p.parent
                 ? el(
                     'button.btn.quiet',
                     {
@@ -2039,11 +2064,12 @@ const App = (() => {
       },
     },
   ];
-  async function useTpl(t, id, ed) {
+  async function useTpl(t, id, ed, x = {}) {
     const p = P.get(id);
-    if (t.db) return go(await create({ kind: 'database', parent: p?.id ?? null, title: t.title(), icon: t.icon, def: t.def() }));
+    if (t.db)
+      return go(await create({ kind: 'database', parent: p?.id ?? null, title: t.title(), icon: t.icon, def: t.def(), ...x }));
     if (!id) {
-      id = await create({ title: t.title?.() || t.name, icon: t.icon, blocks: t.blocks() });
+      id = await create({ title: t.title?.() || t.name, icon: t.icon, blocks: t.blocks(), ...x });
       return go(id);
     }
     set(id, { icon: p.icon || t.icon, ...(!p.title && t.title ? { title: t.title() } : {}) });
@@ -2067,7 +2093,8 @@ const App = (() => {
     '회의 목록': '회의를 캘린더로',
     '신청 접수 양식': '로그인 없이 받는 양식과 처리 현황',
   };
-  const gallery = (into = null) => {
+  // x: 새로 만들 때 함께 정할 값(어디에 둘지)
+  const gallery = (into = null, x = {}) => {
     const part = db => TPL.filter(t => !!t.db === db),
       grid = l =>
         el(
@@ -2079,7 +2106,7 @@ const App = (() => {
               {
                 onclick: () => {
                   closeDlg();
-                  useTpl(t, into, into && cur?.id === into ? cur.ed : null).catch(() => {});
+                  useTpl(t, into, into && cur?.id === into ? cur.ed : null, x).catch(() => {});
                 },
               },
               el('span', {}, t.icon),
@@ -2115,7 +2142,7 @@ const App = (() => {
         }
       };
     try {
-      await ready(box, { title: '오늘 노트', icon: '📅', access: { team: 'none', users: { [TN.me.id]: 'full' } } });
+      await ready(box, { title: '오늘 노트', icon: '📅', access: TN.onlyMe() });
       await ready(id, {
         parent: box,
         title: V.fday(day, 'full'),
@@ -2302,6 +2329,13 @@ const App = (() => {
       (TN.prefs.fav || []).map(i => P.get(i)).filter(p => p && !gone(p)),
       'f',
     );
+    if (!g)
+      sec(
+        '개인',
+        roots.filter(p => p.kind !== 'space' && mine(p)),
+        'p',
+        a => newMenu(a, {}),
+      );
     for (const s of roots.filter(p => p.kind === 'space'))
       sec(
         title(s),
@@ -2331,14 +2365,13 @@ const App = (() => {
         '팀',
         rest.filter(p => !priv(p)),
         't',
-        a => newMenu(a, {}),
+        a => newMenu(a, { access: null }),
       );
     sec(
       '공유됨',
       rest.filter(p => (g ? true : priv(p) && !mine(p))),
       's',
     );
-    if (!g) sec('개인', rest.filter(mine), 'p', a => newMenu(a, { access: { team: 'none', users: { [TN.me.id]: 'full' } } }));
     $('scroll').replaceChildren(box);
     $('foot').replaceChildren(
       ...[
@@ -2356,9 +2389,9 @@ const App = (() => {
       [
         { label: '빈 페이지', icon: 'page', run: () => host.createPage(x) },
         { label: '데이터베이스', icon: 'db', run: async () => go(await create({ kind: 'database', def: DB.newDef(), ...x })) },
-        { label: '템플릿에서', icon: 'copy', run: () => gallery() },
+        { label: '템플릿에서', icon: 'copy', run: () => gallery(null, x) },
         TN.me.role !== 'guest' &&
-          !x.access && {
+          'access' in x && {
             label: '팀스페이스',
             icon: 'team',
             run: async () => {
@@ -2403,7 +2436,7 @@ const App = (() => {
       const t = P.get(z[0].dataset.id),
         id = drag;
       drag = null;
-      if (z[1] === 'in') return set(id, { parent: t.id, ord: Math.max(0, ...kids(t.id).map(k => k.ord)) + 1 });
+      if (z[1] === 'in') return moveIn(id, t.id);
       const l = kids(t.parent && P.has(t.parent) ? t.parent : null).filter(p => p.id !== id),
         i = l.findIndex(p => p.id === t.id) + (z[1] === 'dn' ? 1 : 0),
         a = l[i - 1]?.ord,

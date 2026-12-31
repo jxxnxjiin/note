@@ -425,8 +425,9 @@ const Home = (() => {
 
   /* ---------- 주간 보고 ---------- */
   const folder = async () =>
-    [...P.values()].find(p => p.kind === 'page' && !gone(p) && !p.parent && p.title === Report.FOLDER && canEdit(p.id))?.id ||
-    create({ title: Report.FOLDER, icon: '📈' });
+    [...P.values()].find(
+      p => p.kind === 'page' && !gone(p) && !p.parent && p.title === Report.FOLDER && p.access?.team !== 'none' && canEdit(p.id),
+    )?.id || create({ title: Report.FOLDER, icon: '📈', access: null }); // 팀이 함께 보는 곳
   function report() {
     const l = boards().filter(x => rows(x.d.id).length),
       mon = k => {

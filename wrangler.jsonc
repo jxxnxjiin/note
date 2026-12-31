@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "team-note",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    // "/"는 로그인 확인을 거쳐야 하므로 index.html을 자동으로 내주지 않는다
+    "html_handling": "none",
+    // 메인 색을 입혀서 보내는 파일은 서버가 먼저 받는다
+    "run_worker_first": ["/", "/icon.svg", "/app.webmanifest"]
+  },
+  "durable_objects": { "bindings": [{ "name": "NOTE", "class_name": "Note" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Note"] }],
+  // `npx wrangler d1 create team-note --location apac`이 알려 주는 database_id를 적는다
+  "d1_databases": [
+    { "binding": "DB", "database_name": "team-note", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "team-note" }]
+}

@@ -2,8 +2,15 @@
 /* 비밀번호, 세션, 초대 링크. 비밀번호는 scrypt로, 세션과 초대 토큰은 해시만 저장한다. */
 const crypto = require('node:crypto'),
   { promisify } = require('node:util');
-const scrypt = promisify(crypto.scrypt),
-  DAY = 864e5;
+const DAY = 864e5,
+  scryptOf = promisify(crypto.scrypt);
+// 한 번에 32MB를 쓴다. 메모리가 128MB뿐이라 차례로 돌린다
+let turn = Promise.resolve();
+const scrypt = (...a) => {
+  const r = turn.then(() => scryptOf(...a));
+  turn = r.catch(() => {});
+  return r;
+};
 const token = (n = 32) => crypto.randomBytes(n).toString('base64url'),
   sha = t => crypto.createHash('sha256').update(String(t)).digest('hex');
 const newId = p => p + '_' + crypto.randomBytes(9).toString('hex');
@@ -19,7 +26,7 @@ async function verify(pw, stored) {
     got = await scrypt(pw, Buffer.from(s || '', 'base64'), 64, { N: 32768, maxmem: 96e6 });
   return want.length === got.length && crypto.timingSafeEqual(want, got);
 }
-const DUMMY = hash(token());
+let dummy; // 없는 계정에도 같은 계산을 하게 할 가짜 해시. Workers는 불러오는 중에 난수를 만들 수 없어 처음 쓸 때 만든다
 
 const checkPw = pw => {
   if (typeof pw !== 'string' || pw.length < 10 || pw.length > 200) throw new Error('비밀번호는 10자 이상으로 정해 주세요.');
@@ -40,17 +47,21 @@ const cleanName = n => {
   return n;
 };
 
-async function createUser(db, { email, name, password, role }) {
+// also: 가입과 함께 처리할 [sql, params] 목록. 가입하지 못하면 이것도 없던 일이 된다
+async function createUser(db, { email, name, password, role }, also = []) {
   checkPw(password);
   email = cleanEmail(email);
   name = cleanName(name);
   if (await db.get('SELECT 1 AS x FROM users WHERE email = ?', [email])) throw new Error('이미 가입한 이메일입니다.');
   const n = Number((await db.get('SELECT COUNT(*) AS n FROM users')).n),
     id = newId('u');
-  await db.run(
-    'INSERT INTO users (id, email, name, color, role, active, password_hash, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
-    [id, email, name, COLORS[n % COLORS.length], role, await hash(password), Date.now()],
-  );
+  await db.batch([
+    ...also,
+    [
+      'INSERT INTO users (id, email, name, color, role, active, password_hash, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+      [id, email, name, COLORS[n % COLORS.length], role, await hash(password), Date.now()],
+    ],
+  ]);
   return id;
 }
 async function login(db, email, password) {
@@ -59,7 +70,7 @@ async function login(db, email, password) {
       .trim()
       .toLowerCase(),
   ]);
-  const ok = await verify(String(password || ''), u ? u.password_hash : await DUMMY);
+  const ok = await verify(String(password || ''), u ? u.password_hash : await (dummy ||= hash(token())));
   return u && ok ? u.id : null; // 없는 계정도 같은 시간이 걸리게
 }
 async function startSession(db, user) {
@@ -144,9 +155,8 @@ async function totpOn(db, user, secret, step) {
 }
 // 앱의 숫자나 예비 코드 하나. 한 번 쓴 것은 다시 쓸 수 없다
 const totpUse = (db, user, code) =>
-  db.tx(async t => {
-    await t.lock('totp:' + user);
-    const r = await t.get('SELECT totp FROM users WHERE id = ?', [user]);
+  db.lock('totp:' + user, async () => {
+    const r = await db.get('SELECT totp FROM users WHERE id = ?', [user]);
     if (!r?.totp) return true;
     const o = JSON.parse(r.totp),
       c = String(code || '')
@@ -156,7 +166,7 @@ const totpUse = (db, user, code) =>
     if (step > o.last) o.last = step;
     else if (c.length === 8 && o.codes.includes(sha(c))) o.codes = o.codes.filter(x => x !== sha(c));
     else return false;
-    await t.run('UPDATE users SET totp = ? WHERE id = ?', [JSON.stringify(o), user]);
+    await db.run('UPDATE users SET totp = ? WHERE id = ?', [JSON.stringify(o), user]);
     return true;
   });
 const findInvite = (db, t) =>
@@ -164,9 +174,21 @@ const findInvite = (db, t) =>
     'SELECT i.*, u.name AS user_name FROM invites i LEFT JOIN users u ON u.id = i.user_id WHERE i.token_hash = ? AND i.expires_at > ?',
     [sha(t), Date.now()],
   );
-const useInvite = async (db, t) => {
-  if (!(await db.run('DELETE FROM invites WHERE token_hash = ?', [sha(t)]))) throw new Error('이미 쓴 링크입니다.');
-};
+// 초대 링크로 가입하거나 비밀번호를 새로 정한다. 실패하면 링크는 그대로 남고, 성공하면 한 번만 쓸 수 있다
+const useInvite = (db, t, f) =>
+  db.lock('invite', async () => {
+    const inv = await findInvite(db, t),
+      used = ['DELETE FROM invites WHERE token_hash = ?', [sha(t)]];
+    if (!inv) throw new Error('이미 쓴 링크입니다.');
+    if (!inv.user_id) return createUser(db, { ...f, role: inv.role }, [used]);
+    checkPw(f.password);
+    await db.batch([
+      used,
+      ['UPDATE users SET password_hash = ? WHERE id = ?', [await hash(f.password), inv.user_id]],
+      ['DELETE FROM sessions WHERE user_id = ?', [inv.user_id]],
+    ]);
+    return inv.user_id;
+  });
 const cleanup = async db => {
   await db.run('DELETE FROM sessions WHERE expires_at < ?', [Date.now()]);
   await db.run('DELETE FROM invites WHERE expires_at < ?', [Date.now()]);

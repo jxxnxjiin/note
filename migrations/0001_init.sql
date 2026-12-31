@@ -1,4 +1,4 @@
--- SQLite와 Postgres에서 그대로 도는 문법만 쓴다.
+-- Cloudflare D1. 표를 바꿀 때는 이 파일을 고치지 말고 0002_이름.sql을 더한다.
 --   시각: 1970년부터의 밀리초(BIGINT) / 참거짓: 0, 1(INTEGER) / JSON: TEXT
 CREATE TABLE workspace (
   id   TEXT PRIMARY KEY,
@@ -15,6 +15,7 @@ CREATE TABLE users (
   active        INTEGER NOT NULL DEFAULT 1,
   password_hash TEXT NOT NULL,
   prefs         TEXT NOT NULL DEFAULT '{}',
+  totp          TEXT,                      -- 2단계 인증. 비어 있으면 꺼짐: {열쇠, 마지막으로 쓴 단계, 예비 코드 해시}
   created_at    BIGINT NOT NULL
 );
 
@@ -66,20 +67,28 @@ CREATE TABLE pages (
 );
 CREATE INDEX pages_parent ON pages(parent_id);
 
--- state: 공동 편집 원본(Yjs, base64) / blocks: 읽기용 JSON / body: 검색용 글
+-- 검색용 글
 CREATE TABLE page_docs (
   page_id    TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
-  state      TEXT NOT NULL,
-  blocks     TEXT NOT NULL DEFAULT '{}',
   body       TEXT NOT NULL DEFAULT '',
   updated_at BIGINT NOT NULL
 );
 
+-- 본문. D1은 한 행이 2MB까지라서 긴 글은 n = 0, 1, 2 ... 로 나눠 둔다
+-- kind: state(공동 편집 원본, Yjs base64) / blocks(읽기용 JSON)
+CREATE TABLE doc_parts (
+  page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  kind    TEXT NOT NULL CHECK (kind IN ('state', 'blocks')),
+  n       INTEGER NOT NULL,
+  data    TEXT NOT NULL,
+  PRIMARY KEY (page_id, kind, n)
+) WITHOUT ROWID;
+
+-- 버전의 본문은 R2의 versions/{id}에 있다
 CREATE TABLE page_versions (
   id         TEXT PRIMARY KEY,
   page_id    TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
   title      TEXT NOT NULL DEFAULT '',
-  state      TEXT NOT NULL,
   author_id  TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at BIGINT NOT NULL
 );
@@ -121,6 +130,7 @@ CREATE TABLE reminders (
 );
 CREATE INDEX reminders_at ON reminders(at);
 
+-- 올린 파일의 내용은 R2의 files/{id}에 있다
 CREATE TABLE files (
   id          TEXT PRIMARY KEY,
   page_id     TEXT REFERENCES pages(id) ON DELETE SET NULL,
@@ -154,3 +164,41 @@ CREATE TABLE page_views (
   n       INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (page_id, day, viewer)
 );
+
+-- 누가 무엇을 언제 바꿨는지. 페이지의 변경 기록, 홈의 팀 소식, 주간 보고가 이 표를 읽는다.
+CREATE TABLE activity (
+  id      TEXT PRIMARY KEY,
+  page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  kind    TEXT NOT NULL,                   -- created, prop, title, body, trash, restore, moved
+  prop    TEXT,                            -- kind가 prop일 때 속성 id
+  was     TEXT,                            -- 바뀌기 전 값(JSON)
+  now     TEXT,                            -- 바뀐 뒤 값(JSON)
+  at      BIGINT NOT NULL
+);
+CREATE INDEX activity_page ON activity(page_id, at);
+CREATE INDEX activity_at ON activity(at);
+
+-- 휴대폰·컴퓨터 푸시 알림을 켠 기기
+CREATE TABLE push_subs (
+  endpoint   TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  p256dh     TEXT NOT NULL,
+  auth       TEXT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+CREATE INDEX push_subs_user ON push_subs(user_id);
+
+-- 화면으로 절대 내보내지 않는 서버 전용 값(푸시 서명 열쇠 등)
+CREATE TABLE secrets (
+  name  TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- 페이지나 데이터베이스의 소식을 받기로 한 사람
+CREATE TABLE watchers (
+  page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (page_id, user_id)
+);
+CREATE INDEX watchers_user ON watchers(user_id);
