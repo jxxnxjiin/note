@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <title>팀 노트</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon-180.png" />
+    <link rel="manifest" href="/app.webmanifest" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="팀 노트" />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css"
+    />
+    <link rel="stylesheet" href="/vendor/editor.css" />
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/theme.css" id="theme" />
+    <script src="/js/theme.js"></script>
+  </head>
+  <body>
+    <div id="app">
+      <aside id="side" aria-label="탐색">
+        <div id="ws">
+          <button id="wsname">팀 노트</button
+          ><button class="ib" id="newtop" aria-label="새 페이지" title="새 페이지 (Ctrl+Alt+N)"></button>
+        </div>
+        <div id="nav"></div>
+        <div id="scroll"></div>
+        <div id="foot"></div>
+      </aside>
+      <div id="scrim"></div>
+      <main id="main">
+        <header id="top">
+          <button class="ib" id="burger" aria-label="메뉴 열기"></button>
+          <nav id="crumb" aria-label="위치"></nav>
+          <span id="sync" role="status"></span><span id="here"></span><span id="tops"></span>
+        </header>
+        <div id="offline" hidden>서버와 연결이 끊겼어요. 다시 이어지면 쓰던 내용을 저장합니다.</div>
+        <div id="view"><p class="sub" id="wait">여는 중이에요…</p></div>
+      </main>
+      <aside id="peek" aria-label="페이지 미리 열기" hidden></aside>
+      <aside id="panel" aria-label="댓글" hidden></aside>
+    </div>
+    <div id="menu" hidden></div>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="dlg" aria-labelledby="dlgt">
+      <header>
+        <h2 id="dlgt"></h2>
+        <button class="ib" id="dlgx" aria-label="닫기">×</button>
+      </header>
+      <div class="body" id="dlgb"></div>
+    </dialog>
+    <script src="/js/values.js"></script>
+    <script src="/js/render.js"></script>
+    <script src="/js/report.js"></script>
+    <script src="/js/obsidian.js"></script>
+    <script src="/js/core.js"></script>
+    <script src="/js/charts.js"></script>
+    <script src="/js/dbview.js"></script>
+    <script src="/js/home.js"></script>
+    <script src="/js/phone.js"></script>
+    <script src="/js/graph.js"></script>
+    <script src="/js/app.js"></script>
+  </body>
+</html>
